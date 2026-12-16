@@ -91,9 +91,9 @@ final class DACPClient {
 
     // MARK: Estado
 
-    func status(revision: Int) async throws -> PlayStatus {
+    func status(revision: Int) async throws -> PlayStatus? {
         let data = try await get("/ctrl-int/1/playstatusupdate?revision-number=\(revision)&session-id=\(sessionID)", poll: true)
-        guard let root = DMAP.root(data), root.tag == "cmst" else { throw DACPError.bad("estado") }
+        guard !data.isEmpty, let root = DMAP.root(data), root.tag == "cmst" else { return nil }
         var s = PlayStatus()
         for n in root.children {
             switch n.tag {
@@ -158,20 +158,27 @@ final class DACPClient {
 
     /// Toca uma playlist (a partir de uma faixa, ou do começo)
     func play(playlist: Playlist, from track: Track?) async throws {
-        var itemID = track?.containerItemID ?? 0
-        if track == nil {
+        var start = track
+        if start == nil {
             let list = try await tracks(in: playlist)
             guard let first = list.first else { throw DACPError.bad("playlist vazia") }
-            itemID = first.containerItemID
+            start = first
         }
+        guard let startTrack = start else { return }
         func spec(_ key: String, _ value: String) -> String {
             "&\(key)=\(Self.q("'\(value)'"))"
         }
         var path = "/ctrl-int/1/playspec?session-id=\(sessionID)"
         path += spec("database-spec", "dmap.persistentid:\(dbPersistent)")
         path += spec("container-spec", "dmap.persistentid:\(playlist.persistent)")
-        path += spec("container-item-spec", "dmap.containeritemid:0x" + String(itemID, radix: 16))
-        _ = try await get(path)
+        path += spec("container-item-spec", "dmap.containeritemid:0x" + String(startTrack.containerItemID, radix: 16))
+        do {
+            _ = try await get(path)
+        } catch {
+            // Plano B: toca só a música escolhida
+            onLog?("playspec falhou, tentando tocar a música direto")
+            try await play(query: "('dmap.itemid:\(startTrack.id)')", index: 0)
+        }
     }
 
     // MARK: Álbuns, artistas, músicas e busca

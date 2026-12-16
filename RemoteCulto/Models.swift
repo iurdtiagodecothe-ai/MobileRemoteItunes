@@ -24,7 +24,7 @@ struct Track: Identifiable, Hashable {
     var number = 0
 }
 
-struct PlayStatus {
+struct PlayStatus: Equatable {
     var revision = 1
     var state = 2          // 2 parado, 3 pausado, 4 tocando
     var shuffle = false
@@ -35,6 +35,12 @@ struct PlayStatus {
     var totalMs = 0
     var remainingMs = 0
     var isPlaying: Bool { state == 4 }
+
+    static func == (a: PlayStatus, b: PlayStatus) -> Bool {
+        a.state == b.state && a.shuffle == b.shuffle && a.repeatMode == b.repeatMode
+            && a.title == b.title && a.artist == b.artist && a.album == b.album
+            && a.totalMs == b.totalMs && a.remainingMs == b.remainingMs
+    }
 }
 
 enum DACPError: LocalizedError {

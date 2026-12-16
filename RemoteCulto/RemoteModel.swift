@@ -133,7 +133,7 @@ final class RemoteModel {
                 phase = .connected
                 isConnecting = false
                 await loadInitial(c)
-                startStatusLoop(c)
+                startStatusLoop()
             } catch {
                 addLog("Falha ao conectar: \(error.localizedDescription)")
                 isConnecting = false
@@ -171,26 +171,71 @@ final class RemoteModel {
         }
     }
 
-    private func startStatusLoop(_ c: DACPClient) {
+    private func startStatusLoop() {
         statusTask?.cancel()
         statusTask = Task { @MainActor in
             var revision = 1
+            var failures = 0
             while !Task.isCancelled {
+                guard let c = client else { return }
+                let started = Date()
                 do {
-                    let st = try await c.status(revision: revision)
-                    revision = st.revision
-                    apply(st)
+                    if let st = try await c.status(revision: revision) {
+                        revision = st.revision
+                        apply(st)
+                    }
+                    failures = 0
+                    if phase == .reconnecting { phase = .connected }
+                    // Resposta vazia ou imediata demais: espera um pouco para não ficar em laço rápido
+                    if Date().timeIntervalSince(started) < 0.4 {
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    }
                 } catch {
                     if Task.isCancelled { return }
-                    addLog("Conexão perdida: \(error.localizedDescription)")
-                    connectionLost()
-                    return
+                    if (error as? URLError)?.code == .timedOut { continue }
+                    failures += 1
+                    addLog("Falha ao ler o estado (\(failures)): \(error.localizedDescription)")
+                    if failures >= 2 {
+                        phase = .reconnecting
+                        if await relogin() {
+                            revision = 1
+                            failures = 0
+                            phase = .connected
+                            if let v = try? await client?.getVolume() { volume = v }
+                        } else {
+                            try? await Task.sleep(nanoseconds: 3_000_000_000)
+                        }
+                    } else {
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    }
+                    if failures >= 8 {
+                        startPairing()
+                        return
+                    }
                 }
             }
         }
     }
 
+    /// Refaz o login em silêncio (sem sair da tela atual)
+    private func relogin() async -> Bool {
+        guard let host = hosts.first(where: { $0.id == lastHost?.id }) ?? lastHost else { return false }
+        let c = DACPClient(host: host.address, port: host.port, guid: guid)
+        c.onLog = { [weak self] line in Task { @MainActor in self?.addLog(line) } }
+        do {
+            try await c.login()
+            client = c
+            lastHost = host
+            addLog("Sessão renovada")
+            return true
+        } catch {
+            addLog("Não consegui renovar a sessão: \(error.localizedDescription)")
+            return false
+        }
+    }
+
     private func apply(_ st: PlayStatus) {
+        if st == status { return }
         let changed = st.title != status.title || st.album != status.album
         status = st
         positionBaseMs = max(0, st.totalMs - st.remainingMs)
@@ -209,20 +254,15 @@ final class RemoteModel {
         }
     }
 
-    private func connectionLost() {
-        phase = .reconnecting
+    // MARK: Aviso na tela
+
+    var notice: String?
+
+    func notify(_ text: String) {
+        notice = text
         Task { @MainActor in
-            for _ in 0..<8 {
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
-                if phase == .connected { return }
-                let host = hosts.first { $0.id == lastHost?.id } ?? lastHost
-                guard let host = host else { break }
-                isConnecting = false
-                connect(to: host)
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
-                if phase == .connected { return }
-            }
-            if phase != .connected { startPairing() }
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            if notice == text { notice = nil }
         }
     }
 
@@ -241,9 +281,27 @@ final class RemoteModel {
     }
 
     private func run(_ label: String, _ action: @escaping (DACPClient) async throws -> Void) {
-        guard let c = client else { return }
         Task { @MainActor in
-            do { try await action(c) } catch { addLog("\(label): \(error.localizedDescription)") }
+            guard let c = client else {
+                notify("Sem conexão com o computador")
+                return
+            }
+            do {
+                try await action(c)
+            } catch {
+                addLog("\(label): \(error.localizedDescription). Tentando de novo…")
+                // A sessão pode ter expirado: renova e tenta mais uma vez
+                if await relogin(), let c2 = client {
+                    do {
+                        try await action(c2)
+                    } catch {
+                        addLog("\(label): \(error.localizedDescription)")
+                        notify("Não consegui executar: \(label)")
+                    }
+                } else {
+                    notify("Sem conexão com o computador")
+                }
+            }
         }
     }
 

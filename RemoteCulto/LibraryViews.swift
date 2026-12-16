@@ -31,9 +31,9 @@ struct LibraryView: View {
                 }
             }
             .navigationTitle("Biblioteca")
+            .safeAreaInset(edge: .bottom) { MiniPlayer() }
             .libraryDestinations()
         }
-        .safeAreaInset(edge: .bottom) { MiniPlayer() }
     }
 }
 
@@ -266,6 +266,7 @@ struct SearchView: View {
             }
             .navigationTitle("Buscar")
             .searchable(text: $text, prompt: "Músicas, álbuns e artistas")
+            .safeAreaInset(edge: .bottom) { MiniPlayer() }
             .libraryDestinations()
             .task(id: text) {
                 let term = text.trimmingCharacters(in: .whitespaces)
@@ -283,7 +284,6 @@ struct SearchView: View {
                 searching = false
             }
         }
-        .safeAreaInset(edge: .bottom) { MiniPlayer() }
     }
 }
 
