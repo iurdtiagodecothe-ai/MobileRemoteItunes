@@ -305,11 +305,70 @@ final class RemoteModel {
         }
     }
 
+    // MARK: Pausa com fade (como no Apresenta)
+
+    var fading = false
+    @ObservationIgnored private var fadeTask: Task<Void, Never>?
+    @ObservationIgnored private var fadeOriginal = 0
+
     func playPause() {
-        status.state = status.isPlaying ? 3 : 4
-        positionBaseMs = Int(position(at: Date()))
-        positionDate = Date()
-        run("tocar/pausar") { try await $0.command("playpause") }
+        if fading {
+            cancelFade()
+            return
+        }
+        if status.isPlaying {
+            fadeOutAndPause()
+        } else {
+            status.state = 4
+            positionBaseMs = Int(position(at: Date()))
+            positionDate = Date()
+            run("tocar") { try await $0.command("playpause") }
+        }
+    }
+
+    private func fadeOutAndPause(seconds: Double = 3) {
+        guard let c = client else { return }
+        fadeTask?.cancel()
+        fading = true
+        fadeTask = Task { @MainActor in
+            let original = (try? await c.getVolume()) ?? volume
+            fadeOriginal = original
+            if original <= 0 {
+                try? await c.command("pause")
+                status.state = 3
+                fading = false
+                return
+            }
+            let start = Date()
+            while !Task.isCancelled {
+                let t = Date().timeIntervalSince(start)
+                if t >= seconds { break }
+                let v = Int((Double(original) * (1 - t / seconds)).rounded())
+                try? await c.setVolume(v)
+                volume = v
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+            if Task.isCancelled { return }
+            try? await c.setVolume(0)
+            try? await c.command("pause")
+            status.state = 3
+            positionBaseMs = Int(position(at: Date()))
+            positionDate = Date()
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            try? await c.setVolume(original)
+            volume = original
+            fading = false
+        }
+    }
+
+    /// Toque durante o fade: volta o volume e segue tocando
+    private func cancelFade() {
+        fadeTask?.cancel()
+        fadeTask = nil
+        fading = false
+        let original = fadeOriginal
+        volume = original
+        run("volume") { try await $0.setVolume(original) }
     }
 
     func next() { run("próxima") { try await $0.command("nextitem") } }
