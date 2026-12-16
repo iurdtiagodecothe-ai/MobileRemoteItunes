@@ -1,0 +1,305 @@
+import SwiftUI
+import UIKit
+
+@MainActor
+@Observable
+final class RemoteModel {
+    enum Phase: Equatable {
+        case starting
+        case pairing
+        case connecting(String)
+        case connected
+        case reconnecting
+    }
+
+    var phase: Phase = .starting
+    var hosts: [FoundHost] = []
+    var code = "0000"
+    var log: [String] = []
+    var libraryName = ""
+    var status = PlayStatus()
+    var positionBaseMs = 0
+    var positionDate = Date()
+    var volume = 0
+    var volumeLocked = true
+    var artwork: UIImage?
+    var playlists: [Playlist] = []
+    var pinned: [String] = []
+
+    @ObservationIgnored private var client: DACPClient?
+    @ObservationIgnored private var server: PairingServer?
+    @ObservationIgnored private let finder = HostFinder()
+    @ObservationIgnored private var statusTask: Task<Void, Never>?
+    @ObservationIgnored private var lastHost: FoundHost?
+    @ObservationIgnored private var isConnecting = false
+    @ObservationIgnored private var started = false
+    @ObservationIgnored private let defaults = UserDefaults.standard
+
+    // MARK: Início
+
+    private var guid: String {
+        if let saved = defaults.string(forKey: "guid") { return saved }
+        let fresh = String(format: "%016llX", UInt64.random(in: 1...UInt64.max))
+        defaults.set(fresh, forKey: "guid")
+        return fresh
+    }
+
+    func start() {
+        if started { return }
+        started = true
+        pinned = defaults.stringArray(forKey: "pinned") ?? []
+        finder.onUpdate = { [weak self] found in
+            Task { @MainActor in self?.hostsChanged(found) }
+        }
+        finder.start()
+        if defaults.string(forKey: "serviceName") != nil {
+            phase = .connecting("procurando o computador")
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                if self.phase != .connected && !self.isConnecting { self.startPairing() }
+            }
+        } else {
+            startPairing()
+        }
+    }
+
+    func startPairing() {
+        statusTask?.cancel()
+        client = nil
+        phase = .pairing
+        code = String(format: "%04d", Int.random(in: 0...9999))
+        server?.stop()
+        let s = PairingServer(guid: guid, deviceName: "Remote Culto")
+        s.onLog = { [weak self] line in Task { @MainActor in self?.addLog(line) } }
+        s.onPaired = { [weak self] name in Task { @MainActor in self?.paired(serviceName: name) } }
+        do {
+            try s.start(code: code)
+            server = s
+            addLog("Aguardando o código \(code)")
+        } catch {
+            addLog("Não consegui abrir o pareamento: \(error.localizedDescription)")
+        }
+    }
+
+    private func paired(serviceName: String) {
+        defaults.set(serviceName, forKey: "serviceName")
+        phase = .connecting("pareado, procurando a biblioteca")
+        if let host = hosts.first(where: { matches($0, serviceName) }) {
+            connect(to: host)
+        }
+    }
+
+    private func matches(_ host: FoundHost, _ name: String) -> Bool {
+        !name.isEmpty && host.id.caseInsensitiveCompare(name) == .orderedSame
+    }
+
+    private func hostsChanged(_ found: [FoundHost]) {
+        hosts = found
+        guard !isConnecting, phase != .connected, phase != .reconnecting else { return }
+        guard let saved = defaults.string(forKey: "serviceName") else { return }
+        if let host = found.first(where: { matches($0, saved) }) {
+            if case .pairing = phase { return }
+            connect(to: host)
+        }
+    }
+
+    func connectManual(_ host: FoundHost) {
+        connect(to: host)
+    }
+
+    // MARK: Conexão
+
+    private func connect(to host: FoundHost) {
+        if isConnecting { return }
+        isConnecting = true
+        let previous = phase
+        phase = .connecting(host.library)
+        Task { @MainActor in
+            let c = DACPClient(host: host.address, port: host.port, guid: guid)
+            c.onLog = { [weak self] line in Task { @MainActor in self?.addLog(line) } }
+            do {
+                try await c.login()
+                client = c
+                lastHost = host
+                libraryName = host.library
+                defaults.set(host.id, forKey: "serviceName")
+                server?.stop()
+                server = nil
+                phase = .connected
+                isConnecting = false
+                await loadInitial(c)
+                startStatusLoop(c)
+            } catch {
+                addLog("Falha ao conectar: \(error.localizedDescription)")
+                isConnecting = false
+                if previous == .pairing && server != nil {
+                    phase = .pairing
+                } else {
+                    startPairing()
+                }
+            }
+        }
+    }
+
+    private func loadInitial(_ c: DACPClient) async {
+        if let v = try? await c.getVolume() { volume = v }
+        await reloadPlaylists()
+    }
+
+    func reloadPlaylists() async {
+        guard let c = client else { return }
+        do {
+            playlists = try await c.playlists()
+            addLog("\(playlists.count) playlists carregadas")
+        } catch {
+            addLog("Playlists: \(error.localizedDescription)")
+        }
+    }
+
+    func tracks(in playlist: Playlist) async -> [Track] {
+        guard let c = client else { return [] }
+        do {
+            return try await c.tracks(in: playlist)
+        } catch {
+            addLog("Faixas: \(error.localizedDescription)")
+            return []
+        }
+    }
+
+    private func startStatusLoop(_ c: DACPClient) {
+        statusTask?.cancel()
+        statusTask = Task { @MainActor in
+            var revision = 1
+            while !Task.isCancelled {
+                do {
+                    let st = try await c.status(revision: revision)
+                    revision = st.revision
+                    apply(st)
+                } catch {
+                    if Task.isCancelled { return }
+                    addLog("Conexão perdida: \(error.localizedDescription)")
+                    connectionLost()
+                    return
+                }
+            }
+        }
+    }
+
+    private func apply(_ st: PlayStatus) {
+        let changed = st.title != status.title || st.album != status.album
+        status = st
+        positionBaseMs = max(0, st.totalMs - st.remainingMs)
+        positionDate = Date()
+        if changed { loadArtwork() }
+    }
+
+    private func loadArtwork() {
+        guard let c = client else { return }
+        Task { @MainActor in
+            if let data = await c.artwork() {
+                artwork = UIImage(data: data)
+            } else {
+                artwork = nil
+            }
+        }
+    }
+
+    private func connectionLost() {
+        phase = .reconnecting
+        Task { @MainActor in
+            for _ in 0..<8 {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                if phase == .connected { return }
+                let host = hosts.first { $0.id == lastHost?.id } ?? lastHost
+                guard let host = host else { break }
+                isConnecting = false
+                connect(to: host)
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                if phase == .connected { return }
+            }
+            if phase != .connected { startPairing() }
+        }
+    }
+
+    func forgetAndPair() {
+        defaults.removeObject(forKey: "serviceName")
+        isConnecting = false
+        startPairing()
+    }
+
+    // MARK: Comandos
+
+    func position(at date: Date) -> Double {
+        guard status.isPlaying else { return Double(positionBaseMs) }
+        let elapsed = date.timeIntervalSince(positionDate) * 1000
+        return min(Double(max(status.totalMs, 1)), Double(positionBaseMs) + elapsed)
+    }
+
+    private func run(_ label: String, _ action: @escaping (DACPClient) async throws -> Void) {
+        guard let c = client else { return }
+        Task { @MainActor in
+            do { try await action(c) } catch { addLog("\(label): \(error.localizedDescription)") }
+        }
+    }
+
+    func playPause() {
+        status.state = status.isPlaying ? 3 : 4
+        positionBaseMs = Int(position(at: Date()))
+        positionDate = Date()
+        run("tocar/pausar") { try await $0.command("playpause") }
+    }
+
+    func next() { run("próxima") { try await $0.command("nextitem") } }
+    func previous() { run("anterior") { try await $0.command("previtem") } }
+
+    func toggleShuffle() {
+        let on = !status.shuffle
+        status.shuffle = on
+        run("aleatório") { try await $0.setShuffle(on) }
+    }
+
+    func cycleRepeat() {
+        let next = status.repeatMode == 0 ? 2 : (status.repeatMode == 2 ? 1 : 0)
+        status.repeatMode = next
+        run("repetir") { try await $0.setRepeat(next) }
+    }
+
+    func commitVolume() {
+        let v = volume
+        run("volume") { try await $0.setVolume(v) }
+    }
+
+    func seek(ms: Int) {
+        positionBaseMs = ms
+        positionDate = Date()
+        run("posição") { try await $0.seek(ms: ms) }
+    }
+
+    func play(_ playlist: Playlist, from track: Track? = nil) {
+        run("tocar playlist") { try await $0.play(playlist: playlist, from: track) }
+    }
+
+    // MARK: Playlists fixadas
+
+    func isPinned(_ playlist: Playlist) -> Bool {
+        pinned.contains(playlist.persistent)
+    }
+
+    func togglePin(_ playlist: Playlist) {
+        if let i = pinned.firstIndex(of: playlist.persistent) {
+            pinned.remove(at: i)
+        } else {
+            pinned.append(playlist.persistent)
+        }
+        defaults.set(pinned, forKey: "pinned")
+    }
+
+    // MARK: Diagnóstico
+
+    func addLog(_ line: String) {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        log.append("\(f.string(from: Date()))  \(line)")
+        if log.count > 200 { log.removeFirst(log.count - 200) }
+    }
+}
