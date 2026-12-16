@@ -173,4 +173,129 @@ final class DACPClient {
         path += spec("container-item-spec", "dmap.containeritemid:0x" + String(itemID, radix: 16))
         _ = try await get(path)
     }
+
+    // MARK: Álbuns, artistas, músicas e busca
+
+    func groups(_ kind: GroupKind, query: String? = nil) async throws -> [LibraryGroup] {
+        let meta = "dmap.itemname,dmap.itemid,dmap.persistentid,daap.songartist,daap.songyear,dmap.itemcount"
+        let type = kind == .albums ? "albums" : "artists"
+        let sort = kind == .albums ? "album" : "name"
+        var path = "/databases/\(dbID)/groups?session-id=\(sessionID)&meta=\(Self.q(meta))&type=music&group-type=\(type)&sort=\(sort)&include-sort-headers=0"
+        if let query = query { path += "&query=\(Self.q(query))" }
+        let data = try await get(path)
+        guard let root = DMAP.root(data) else { throw DACPError.bad("grupos") }
+        var result: [LibraryGroup] = []
+        for item in root.child("mlcl")?.all("mlit") ?? [] {
+            let name = item.child("minm")?.string ?? ""
+            result.append(LibraryGroup(
+                id: item.child("miid")?.int ?? 0,
+                persistent: item.child("mper")?.uint64 ?? 0,
+                name: name.isEmpty ? "(Sem nome)" : name,
+                artist: item.child("asar")?.string ?? "",
+                year: item.child("asyr")?.int ?? 0,
+                count: item.child("mimc")?.int ?? 0,
+                kind: kind))
+        }
+        return result.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    func songs(query: String) async throws -> [Track] {
+        let meta = "dmap.itemname,dmap.itemid,daap.songartist,daap.songalbum,daap.songtime,daap.songtracknumber"
+        let path = "/databases/\(dbID)/items?session-id=\(sessionID)&meta=\(Self.q(meta))&type=music&sort=album&query=\(Self.q(query))"
+        let data = try await get(path)
+        guard let root = DMAP.root(data) else { throw DACPError.bad("músicas") }
+        var result: [Track] = []
+        for item in root.child("mlcl")?.all("mlit") ?? [] {
+            result.append(Track(
+                id: item.child("miid")?.int ?? 0,
+                containerItemID: 0,
+                name: item.child("minm")?.string ?? "",
+                artist: item.child("asar")?.string ?? "",
+                album: item.child("asal")?.string ?? "",
+                ms: item.child("astm")?.int ?? 0,
+                number: item.child("astn")?.int ?? 0))
+        }
+        return result
+    }
+
+    static func escape(_ text: String) -> String {
+        text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
+    }
+
+    func search(_ term: String) async throws -> SearchResults {
+        let t = Self.escape(term)
+        let songQuery = "('dmap.itemname:*\(t)*','daap.songartist:*\(t)*','daap.songalbum:*\(t)*')"
+        let albumQuery = "('daap.songalbum:*\(t)*','daap.songartist:*\(t)*')"
+        let artistQuery = "('daap.songartist:*\(t)*')"
+        async let songs = try? self.songs(query: songQuery)
+        async let albums = try? self.groups(.albums, query: albumQuery)
+        async let artists = try? self.groups(.artists, query: artistQuery)
+        var out = SearchResults()
+        out.songs = await songs ?? []
+        out.albums = await albums ?? []
+        out.artists = await artists ?? []
+        return out
+    }
+
+    /// Toca o resultado de uma consulta, começando na posição `index`
+    func play(query: String, index: Int) async throws {
+        _ = try await get("/ctrl-int/1/cue?command=play&query=\(Self.q(query))&index=\(index)&sort=album&session-id=\(sessionID)")
+    }
+
+    func groupArtwork(_ group: LibraryGroup) async -> Data? {
+        let type = group.kind == .albums ? "albums" : "artists"
+        let path = "/databases/\(dbID)/groups/\(group.id)/extra_data/artwork?session-id=\(sessionID)&mw=120&mh=120&group-type=\(type)"
+        guard let data = try? await get(path), !data.isEmpty else { return nil }
+        return data
+    }
+
+    // MARK: Up Next
+
+    func upNext() async throws -> [QueueItem] {
+        let data = try await get("/ctrl-int/1/playqueue-contents?span=50&session-id=\(sessionID)")
+        guard let root = DMAP.root(data) else { throw DACPError.bad("fila") }
+        var found: [DMAPNode] = []
+        func walk(_ node: DMAPNode) {
+            for child in node.children {
+                if child.tag == "mlit" { found.append(child) } else { walk(child) }
+            }
+        }
+        walk(root)
+        var result: [QueueItem] = []
+        for (i, item) in found.enumerated() {
+            let title = item.child("ceQn")?.string ?? item.child("minm")?.string ?? ""
+            let artist = item.child("ceQr")?.string ?? item.child("asar")?.string ?? ""
+            result.append(QueueItem(id: i, title: title.isEmpty ? "Item \(i + 1)" : title, artist: artist))
+        }
+        return result
+    }
+
+    func enqueue(query: String, next: Bool) async throws {
+        _ = try await get("/ctrl-int/1/playqueue-edit?command=add&query=\(Self.q(query))&sort=album&mode=\(next ? 1 : 3)&session-id=\(sessionID)")
+    }
+
+    // MARK: AirPlay
+
+    func speakers() async throws -> [Speaker] {
+        let data = try await get("/ctrl-int/1/getspeakers?session-id=\(sessionID)")
+        guard let root = DMAP.root(data) else { throw DACPError.bad("alto-falantes") }
+        var result: [Speaker] = []
+        for item in root.all("mdcl") {
+            result.append(Speaker(
+                id: item.child("msma")?.uint64 ?? 0,
+                name: item.child("minm")?.string ?? "Alto-falante",
+                active: (item.child("caia")?.int ?? 0) != 0,
+                volume: item.child("cmvo")?.int ?? 0))
+        }
+        return result
+    }
+
+    func setSpeakers(_ ids: [UInt64]) async throws {
+        let list = ids.map { $0 == 0 ? "0" : "0x" + String($0, radix: 16, uppercase: true) }.joined(separator: ",")
+        _ = try await get("/ctrl-int/1/setspeakers?speaker-id=\(Self.q(list))&session-id=\(sessionID)")
+    }
+
+    func setSpeakerVolume(_ speaker: Speaker, _ percent: Int) async throws {
+        _ = try await get("/ctrl-int/1/setproperty?include-speaker-id=\(Self.q(speaker.idText))&dmcp.volume=\(percent).000000&session-id=\(sessionID)")
+    }
 }

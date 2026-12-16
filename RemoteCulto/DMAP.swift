@@ -50,7 +50,7 @@ enum DMAP {
     static let containers: Set<String> = [
         "mlog", "mlcl", "mlit", "avdb", "aply", "apso", "abro", "agal", "abal", "abar",
         "mccr", "cmst", "casp", "mdcl", "cmpa", "msrv", "mupd", "mbcl", "adbs", "cmgt",
-        "ceQR", "ceQA", "ceQS", "mqt1"
+        "ceQR", "ceQA", "ceQS", "mqt1", "agar"
     ]
 
     static func parse(_ data: Data) -> [DMAPNode] {

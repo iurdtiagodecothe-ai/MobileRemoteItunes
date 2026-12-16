@@ -25,7 +25,12 @@ final class RemoteModel {
     var artwork: UIImage?
     var playlists: [Playlist] = []
     var pinned: [String] = []
+    var speakers: [Speaker] = []
+    var queue: [QueueItem] = []
 
+    @ObservationIgnored private var albumsCache: [LibraryGroup]?
+    @ObservationIgnored private var artistsCache: [LibraryGroup]?
+    @ObservationIgnored private let thumbCache = NSCache<NSString, UIImage>()
     @ObservationIgnored private var client: DACPClient?
     @ObservationIgnored private var server: PairingServer?
     @ObservationIgnored private let finder = HostFinder()
@@ -277,6 +282,109 @@ final class RemoteModel {
 
     func play(_ playlist: Playlist, from track: Track? = nil) {
         run("tocar playlist") { try await $0.play(playlist: playlist, from: track) }
+    }
+
+
+    // MARK: Biblioteca e busca
+
+    func groups(_ kind: GroupKind, query: String? = nil) async -> [LibraryGroup] {
+        if query == nil {
+            if kind == .albums, let cached = albumsCache { return cached }
+            if kind == .artists, let cached = artistsCache { return cached }
+        }
+        guard let c = client else { return [] }
+        do {
+            let list = try await c.groups(kind, query: query)
+            if query == nil {
+                if kind == .albums { albumsCache = list } else { artistsCache = list }
+            }
+            return list
+        } catch {
+            addLog("Biblioteca: \(error.localizedDescription)")
+            return []
+        }
+    }
+
+    func songs(query: String) async -> [Track] {
+        guard let c = client else { return [] }
+        do {
+            return try await c.songs(query: query)
+        } catch {
+            addLog("Músicas: \(error.localizedDescription)")
+            return []
+        }
+    }
+
+    func search(_ term: String) async -> SearchResults {
+        guard let c = client else { return SearchResults() }
+        return (try? await c.search(term)) ?? SearchResults()
+    }
+
+    func thumbnail(_ group: LibraryGroup) async -> UIImage? {
+        let key = "\(group.kind)-\(group.id)" as NSString
+        if let hit = thumbCache.object(forKey: key) { return hit }
+        guard let c = client, let data = await c.groupArtwork(group), let image = UIImage(data: data) else { return nil }
+        thumbCache.setObject(image, forKey: key)
+        return image
+    }
+
+    func play(query: String, index: Int) {
+        run("tocar") { try await $0.play(query: query, index: index) }
+    }
+
+    func enqueue(query: String, next: Bool) {
+        run("fila") { try await $0.enqueue(query: query, next: next) }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            await loadQueue()
+        }
+    }
+
+    // MARK: Up Next
+
+    func loadQueue() async {
+        guard let c = client else { return }
+        do {
+            let all = try await c.upNext()
+            if let current = all.firstIndex(where: { $0.title == status.title }) {
+                queue = Array(all.dropFirst(current + 1))
+            } else {
+                queue = all
+            }
+        } catch {
+            addLog("Up Next: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: AirPlay
+
+    func loadSpeakers() async {
+        guard let c = client else { return }
+        do {
+            speakers = try await c.speakers()
+        } catch {
+            addLog("AirPlay: \(error.localizedDescription)")
+        }
+    }
+
+    func setSpeaker(_ speaker: Speaker, active: Bool) {
+        guard let i = speakers.firstIndex(where: { $0.id == speaker.id }) else { return }
+        var updated = speakers
+        updated[i].active = active
+        let ids = updated.filter { $0.active }.map { $0.id }
+        if ids.isEmpty { return }
+        speakers = updated
+        run("alto-falantes") { try await $0.setSpeakers(ids) }
+    }
+
+    func setSpeakerVolumeLocal(_ speaker: Speaker, _ value: Int) {
+        guard let i = speakers.firstIndex(where: { $0.id == speaker.id }) else { return }
+        speakers[i].volume = value
+    }
+
+    func commitSpeakerVolume(_ speaker: Speaker) {
+        guard let current = speakers.first(where: { $0.id == speaker.id }) else { return }
+        run("volume da caixa") { try await $0.setSpeakerVolume(current, current.volume) }
     }
 
     // MARK: Playlists fixadas

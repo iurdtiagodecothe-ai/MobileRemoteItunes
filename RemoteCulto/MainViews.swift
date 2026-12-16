@@ -5,8 +5,10 @@ struct MainTabs: View {
         TabView {
             CultoView()
                 .tabItem { Label("Culto", systemImage: "play.circle.fill") }
-            PlaylistsView()
-                .tabItem { Label("Playlists", systemImage: "music.note.list") }
+            LibraryView()
+                .tabItem { Label("Biblioteca", systemImage: "books.vertical.fill") }
+            SearchView()
+                .tabItem { Label("Buscar", systemImage: "magnifyingglass") }
             NowPlayingView()
                 .tabItem { Label("Tocando", systemImage: "waveform") }
             SettingsView()
@@ -159,32 +161,28 @@ struct PlaylistsView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            List(visible) { playlist in
-                NavigationLink(value: playlist) {
-                    HStack {
-                        Button {
-                            model.togglePin(playlist)
-                        } label: {
-                            Image(systemName: model.isPinned(playlist) ? "star.fill" : "star")
-                                .foregroundStyle(.yellow)
-                        }
-                        .buttonStyle(.borderless)
-                        VStack(alignment: .leading) {
-                            Text(playlist.name)
-                            Text("\(playlist.count) itens")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+        List(visible) { playlist in
+            NavigationLink(value: playlist) {
+                HStack {
+                    Button {
+                        model.togglePin(playlist)
+                    } label: {
+                        Image(systemName: model.isPinned(playlist) ? "star.fill" : "star")
+                            .foregroundStyle(.yellow)
+                    }
+                    .buttonStyle(.borderless)
+                    VStack(alignment: .leading) {
+                        Text(playlist.name)
+                        Text("\(playlist.count) itens")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
-            .navigationTitle("Playlists")
-            .navigationDestination(for: Playlist.self) { PlaylistDetailView(playlist: $0) }
-            .searchable(text: $search)
-            .refreshable { await model.reloadPlaylists() }
-            .safeAreaInset(edge: .bottom) { MiniPlayer() }
         }
+        .navigationTitle("Playlists")
+        .searchable(text: $search)
+        .refreshable { await model.reloadPlaylists() }
     }
 }
 
@@ -234,6 +232,8 @@ struct PlaylistDetailView: View {
 struct NowPlayingView: View {
     @Environment(RemoteModel.self) private var model
     @State private var scrub: Double?
+    @State private var showSpeakers = false
+    @State private var showQueue = false
 
     private func clock(_ ms: Double) -> String {
         let total = max(0, Int(ms / 1000))
@@ -321,9 +321,22 @@ struct NowPlayingView: View {
             .font(.title2)
 
             VolumeRow()
+
+            HStack {
+                Button { showSpeakers = true } label: {
+                    Label("AirPlay", systemImage: "airplayaudio")
+                }
+                Spacer()
+                Button { showQueue = true } label: {
+                    Label("Up Next", systemImage: "list.bullet")
+                }
+            }
+            .font(.headline)
             Spacer(minLength: 0)
         }
         .padding(24)
+        .sheet(isPresented: $showSpeakers) { SpeakersView() }
+        .sheet(isPresented: $showQueue) { QueueView() }
     }
 }
 

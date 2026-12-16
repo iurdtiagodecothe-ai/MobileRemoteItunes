@@ -21,6 +21,7 @@ struct Track: Identifiable, Hashable {
     let artist: String
     let album: String
     let ms: Int
+    var number = 0
 }
 
 struct PlayStatus {
@@ -48,4 +49,43 @@ enum DACPError: LocalizedError {
         case .bad(let what): return "Resposta inesperada (\(what))"
         }
     }
+}
+
+enum GroupKind: Hashable {
+    case albums
+    case artists
+}
+
+struct LibraryGroup: Identifiable, Hashable {
+    let id: Int
+    let persistent: UInt64
+    let name: String
+    let artist: String
+    let year: Int
+    let count: Int
+    let kind: GroupKind
+}
+
+struct Speaker: Identifiable, Hashable {
+    let id: UInt64
+    var name: String
+    var active: Bool
+    var volume: Int
+
+    var idText: String {
+        id == 0 ? "0" : "0x" + String(id, radix: 16, uppercase: true)
+    }
+}
+
+struct QueueItem: Identifiable, Hashable {
+    let id: Int
+    let title: String
+    let artist: String
+}
+
+struct SearchResults {
+    var artists: [LibraryGroup] = []
+    var albums: [LibraryGroup] = []
+    var songs: [Track] = []
+    var isEmpty: Bool { artists.isEmpty && albums.isEmpty && songs.isEmpty }
 }
